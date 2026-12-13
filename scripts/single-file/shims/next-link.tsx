@@ -11,7 +11,7 @@ export function offlineHref(href: string): { href: string; external: boolean } {
 }
 
 const Link = forwardRef<HTMLAnchorElement, Props>(function Link({ href, prefetch: _p, replace: _r, scroll: _s, ...rest }, ref) {
-  const raw = typeof href === "string" ? href : (href.pathname ?? "/");
+  const raw = typeof href === "string" ? href : ((href as { pathname?: string }).pathname ?? "/");
   const { href: to, external } = offlineHref(raw);
   return <a ref={ref} href={to} {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})} {...rest} />;
 });
