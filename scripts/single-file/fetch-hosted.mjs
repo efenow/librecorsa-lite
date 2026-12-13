@@ -13,13 +13,13 @@
 //    it from the site and keeps it (boot.js `__lcRecord`).
 // 3. A livery's files are named by its body (the GLB's skinMaps), so each livery folder is tried with the file names
 //    the recorded ones of its car used. Music and venue art are tried by name. A file the site doesn't have is skipped.
-import { build } from "esbuild";
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadRegistry, rebuiltFile, venueFiles } from "./registry.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../..");
@@ -35,27 +35,7 @@ const PARALLEL = 12;
 
 // ---- 1. The registries ----
 
-async function registry() {
-  const out = await build({
-    stdin: {
-      contents: `import { CARS } from "@/lib/cars/car-registry"; import { TRACKS } from "@/lib/track-registry";
-        export default { cars: CARS, tracks: TRACKS };`,
-      resolveDir: ROOT,
-      loader: "ts",
-    },
-    bundle: true,
-    write: false,
-    platform: "node",
-    format: "esm",
-    alias: { "@": join(ROOT, "src") },
-    define: { "process.env.NEXT_PUBLIC_HOSTED_CONTENT": '"1"', "process.env.NODE_ENV": '"production"' },
-    logLevel: "error",
-  });
-  const mod = await import("data:text/javascript;base64," + Buffer.from(out.outputFiles[0].text).toString("base64"));
-  return JSON.parse(JSON.stringify(mod.default));
-}
-
-const { cars, tracks } = await registry();
+const { cars, tracks, venues, rebuilt } = await loadRegistry();
 const wanted = (id) => only.size === 0 || only.has(id);
 console.log(`${cars.length} cars, ${tracks.length} circuits in the registries`);
 
@@ -143,6 +123,8 @@ if (!argv.includes("--skip-record")) {
       ([proxy, skinsJson]) => {
         window.__lcRecord = proxy;
         localStorage.setItem("librecorsa.carSkins", skinsJson);
+        // Past the first start's setup questions (player-settings.ts ONBOARDED_STORAGE_KEY), so Enter drives
+        localStorage.setItem("bugesera.onboarded", "1");
       },
       [PROXY, JSON.stringify(skins)],
     );
@@ -159,6 +141,9 @@ if (!argv.includes("--skip-record")) {
       // Sounds start on the first key press; Enter starts the quick drive (the cockpit, the start lights, the AI files)
       await tab.keyboard.press("Shift");
       await tab.keyboard.press("Enter");
+      await settle();
+      // Every camera, the cockpit's model among them
+      for (let i = 0; i < 6; i++) await tab.keyboard.press("KeyC");
       await settle();
     } catch (err) {
       console.warn(`  ${label}: ${err instanceof Error ? err.message : err}`);
@@ -186,6 +171,11 @@ if (!argv.includes("--skip-record")) {
 const tries = new Set();
 const strings = (v) => (typeof v === "string" ? [v] : Array.isArray(v) ? v.flatMap(strings) : v && typeof v === "object" ? Object.values(v).flatMap(strings) : []);
 for (const s of strings({ cars, tracks })) if (/^\/(cars|tracks|lc26|gt3|music)\/[\w./-]+\.\w+$/.test(s)) tries.add(s);
+// The files the game's code names outright (cockpits, shared tyre art); build.mjs leaves the code beside the page
+const code = join(ROOT, "dist/.single-file/app.js");
+if (existsSync(code) && only.size === 0) {
+  for (const [, p] of readFileSync(code, "utf8").matchAll(/["'`](\/(?:cars|tracks|lc26|gt3|music)\/[\w./-]+\.(?:glb|json|webp|png|jpg|ktx2|ogg|wav|mp3|bin))["'`]/g)) tries.add(p);
+}
 for (const car of cars.filter((c) => wanted(c.id))) {
   const dir = `/cars/${car.id}/skins/`;
   // The file names its recorded liveries used
@@ -199,6 +189,9 @@ for (const car of cars.filter((c) => wanted(c.id))) {
     tries.add(`${base.replace(/\/?$/, "/")}thumb.webp`);
   }
 }
+// Both builds of each venue's pair: the recorder's software GPU loads the KTX2 one
+for (const venue of venues.filter((v) => v.layouts.some(wanted))) for (const b of [venue.build, venue.ktx2Build].filter(Boolean)) for (const f of venueFiles(venue, b)) tries.add(f);
+for (const m of rebuilt) tries.add(rebuiltFile(m));
 for (const track of tracks.filter((t) => wanted(t.id))) {
   tries.add(`/music/${track.id}.mp3`);
   for (const w of [960, 1600]) tries.add(`/tracks/${track.id}/hero-${w}.webp`);

@@ -2,25 +2,25 @@
 // Shrinks the hosted files fetch-hosted.mjs downloaded (dist/hosted/raw/) into dist/hosted/packed/, for build.mjs's
 // --content. Every file keeps its path, so the game asks for it as before; what changes is how it is stored:
 //
-// - GLB: each texture re-encoded as WebP (EXT_texture_webp), no larger than MAX_TEXTURE_CAR / MAX_TEXTURE_TRACK px.
-//   Geometry, names, extras and the meshopt compression the files already have stay as they are (the circuits' physics
-//   meshes are read from them: scripts/tracks/compress-track-glb.mjs). A sealed model (docs/HOSTED-CONTENT.md) is
+// - GLB: each embedded image re-encoded as WebP, no larger than MAX_TEXTURE_CAR / MAX_TEXTURE_TRACK px, in place
+//   (shrinkGlb). Geometry, indices, names, extras and the files' meshopt compression stay byte for byte (the circuits'
+//   physics meshes are read from them: scripts/tracks/compress-track-glb.mjs). A sealed model (docs/HOSTED-CONTENT.md) is
 //   opened, shrunk and sealed again when LIBRECORSA_CONTENT_KEY is set; without the key it is copied unchanged.
 // - Images (liveries, art): WebP no larger than MAX_IMAGE px, whatever their name says (browsers read the bytes).
 // - Sounds: Ogg Vorbis at a low quality, WAV included (the game decodes with decodeAudioData, which reads the bytes);
 //   music as low-rate MP3.
+// - Left out: a circuit's second and third forms (registry.mjs `redundantFiles`): its KTX2 conversion and, at a venue
+//   with a shared model, each layout's full GLB. The game falls back from them to the WebP models kept here.
 //
 //   node scripts/single-file/compress-hosted.mjs [--force]
-import { NodeIO } from "@gltf-transform/core";
-import { ALL_EXTENSIONS, EXTTextureWebP } from "@gltf-transform/extensions";
-import { MeshoptDecoder, MeshoptEncoder } from "meshoptimizer";
 import sharp from "sharp";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, renameSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, renameSync, rmSync } from "node:fs";
 import { cpus } from "node:os";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isSealed, loadContentKeys, open, seal } from "../lib/content-seal.mjs";
+import { loadRegistry, redundantFiles } from "./registry.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const RAW = join(ROOT, "dist/hosted/raw");
@@ -40,31 +40,80 @@ const keys = (() => {
   }
 })();
 
-await MeshoptDecoder.ready;
-await MeshoptEncoder.ready;
-const io = new NodeIO()
-  .registerExtensions(ALL_EXTENSIONS)
-  .registerDependencies({ "meshopt.decoder": MeshoptDecoder, "meshopt.encoder": MeshoptEncoder });
-
+/**
+ * A GLB with each embedded PNG, JPEG or WebP image re-encoded as WebP no larger than `maxSize`, and nothing else
+ * changed: the JSON keeps every index (a venue's layout files point into its shared file by index: venue-model.ts),
+ * every extension and extra, and each buffer range other than the images (meshopt streams included) keeps its bytes;
+ * only offsets move to close up the binary chunk.
+ */
 async function shrinkGlb(bytes, maxSize) {
-  const doc = await io.readBinary(new Uint8Array(bytes));
-  let changed = false;
-  for (const texture of doc.getRoot().listTextures()) {
-    const image = texture.getImage();
-    // KTX2 (phone models) is GPU-compressed already
-    if (!image || !/^image\/(png|jpeg|webp)$/.test(texture.getMimeType())) continue;
-    const meta = await sharp(image).metadata();
-    const out = await sharp(image)
+  if (bytes.readUInt32LE(0) !== 0x46546c67) return bytes;
+  const jsonLength = bytes.readUInt32LE(12);
+  const json = JSON.parse(bytes.subarray(20, 20 + jsonLength).toString("utf8"));
+  const binStart = 20 + jsonLength + 8;
+  if (binStart > bytes.length || bytes.readUInt32LE(20 + jsonLength + 4) !== 0x004e4942) return bytes;
+  const bin = bytes.subarray(binStart, binStart + bytes.readUInt32LE(20 + jsonLength));
+  const views = json.bufferViews ?? [];
+  // Each range of the binary chunk something points at: buffer views of buffer 0, and meshopt's compressed streams
+  const refs = [];
+  views.forEach((v, i) => {
+    if ((v.buffer ?? 0) === 0 && v.byteLength) refs.push({ owner: v, start: v.byteOffset ?? 0, end: (v.byteOffset ?? 0) + v.byteLength, view: i });
+    const m = v.extensions?.EXT_meshopt_compression;
+    if (m && (m.buffer ?? 0) === 0) refs.push({ owner: m, start: m.byteOffset ?? 0, end: (m.byteOffset ?? 0) + m.byteLength });
+  });
+  // New bytes for the views that hold a shrinkable image
+  const replaced = new Map();
+  for (const image of json.images ?? []) {
+    if (image.bufferView === undefined || !/^image\/(png|jpeg|webp)$/.test(image.mimeType ?? "")) continue;
+    const v = views[image.bufferView];
+    if ((v.buffer ?? 0) !== 0 || replaced.has(image.bufferView)) continue;
+    const source = bin.subarray(v.byteOffset ?? 0, (v.byteOffset ?? 0) + v.byteLength);
+    const meta = await sharp(source).metadata();
+    const out = await sharp(source)
       .resize({ width: maxSize, height: maxSize, fit: "inside", withoutEnlargement: true })
-      .webp({ ...WEBP, alphaQuality: 80, lossless: false })
+      .webp({ ...WEBP, alphaQuality: 80 })
       .toBuffer();
-    if (out.length >= image.length && (meta.width ?? 0) <= maxSize && (meta.height ?? 0) <= maxSize) continue;
-    texture.setImage(out).setMimeType("image/webp");
-    changed = true;
+    const smaller = (meta.width ?? 0) > maxSize || (meta.height ?? 0) > maxSize || out.length < source.length;
+    if (!smaller) continue;
+    replaced.set(image.bufferView, out);
+    image.mimeType = "image/webp";
   }
-  if (!changed) return bytes;
-  doc.createExtension(EXTTextureWebP).setRequired(true);
-  return Buffer.from(await io.writeBinary(doc));
+  if (replaced.size === 0) return bytes;
+  // Lay the ranges out again in their order, an image's at its new length; ranges that overlap move as one block
+  refs.sort((a, b) => a.start - b.start || b.end - a.end);
+  const chunks = [];
+  let at = 0;
+  for (let i = 0; i < refs.length; ) {
+    let end = refs[i].end;
+    let j = i + 1;
+    while (j < refs.length && refs[j].start < end) end = Math.max(end, refs[j++].end);
+    const group = refs.slice(i, j);
+    at = Math.ceil(at / 16) * 16;
+    const image = group.length === 1 && group[0].view !== undefined ? replaced.get(group[0].view) : undefined;
+    const data = image ?? bin.subarray(group[0].start, end);
+    for (const r of group) {
+      r.owner.byteOffset = at + (r.start - group[0].start);
+      if (image) r.owner.byteLength = image.length;
+    }
+    chunks.push({ at, data });
+    at += data.length;
+    i = j;
+  }
+  const newBin = Buffer.alloc(Math.ceil(at / 4) * 4);
+  for (const c of chunks) Buffer.from(c.data.buffer, c.data.byteOffset, c.data.length).copy(newBin, c.at);
+  json.buffers[0].byteLength = newBin.length;
+  let jsonBytes = Buffer.from(JSON.stringify(json), "utf8");
+  jsonBytes = Buffer.concat([jsonBytes, Buffer.alloc((4 - (jsonBytes.length % 4)) % 4, 0x20)]);
+  const header = Buffer.alloc(20);
+  header.writeUInt32LE(0x46546c67, 0);
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(12 + 8 + jsonBytes.length + 8 + newBin.length, 8);
+  header.writeUInt32LE(jsonBytes.length, 12);
+  header.writeUInt32LE(0x4e4f534a, 16);
+  const binHeader = Buffer.alloc(8);
+  binHeader.writeUInt32LE(newBin.length, 0);
+  binHeader.writeUInt32LE(0x004e4942, 4);
+  return Buffer.concat([header, jsonBytes, binHeader, newBin]);
 }
 
 async function shrink(path, bytes) {
@@ -91,9 +140,16 @@ async function shrink(path, bytes) {
   return bytes;
 }
 
+const redundant = redundantFiles(await loadRegistry());
+
 const walk = (dir) =>
   readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name)) : e.name.endsWith(".part") ? [] : [join(dir, e.name)]));
-const queue = walk(RAW);
+const queue = walk(RAW).filter((file) => !redundant.has("/" + relative(RAW, file).split(sep).join("/")));
+// A packed file whose source is gone or now left out goes too
+if (existsSync(PACKED)) {
+  const keep = new Set(queue.map((file) => relative(RAW, file)));
+  for (const file of walk(PACKED)) if (!keep.has(relative(PACKED, file))) rmSync(file);
+}
 let before = 0;
 let after = 0;
 let sealedKept = 0;

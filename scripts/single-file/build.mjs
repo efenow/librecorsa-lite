@@ -126,6 +126,9 @@ for (const [name, path] of workers) {
   workerCode.set(name, out.outputFiles.find((f) => f.path.endsWith(".js")).text);
 }
 const appJs = app.outputFiles.find((f) => f.path.endsWith(".js")).text;
+// For fetch-hosted.mjs, which reads the file paths the code names
+mkdirSync(join(ROOT, "dist/.single-file"), { recursive: true });
+writeFileSync(join(ROOT, "dist/.single-file/app.js"), appJs);
 const moduleCss = app.outputFiles.filter((f) => f.path.endsWith(".css")).map((f) => f.text).join("\n");
 
 // ---- Styles and fonts ----
