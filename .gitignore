@@ -92,3 +92,6 @@ UI-RESEARCH-*.md
 
 # Renders of cars wearing their livery templates (scripts/cars/build-livery-templates.ts checks), for review only
 /docs/livery-templates/_checks/
+
+# Single-file offline build (npm run single-file) and its downloaded hosted content
+/dist/
