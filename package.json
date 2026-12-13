@@ -18,6 +18,7 @@
     "ffb": "tsx scripts/ffb-bridge/ffb-bridge.ts",
     "launcher:build": "node launcher/build.mjs",
     "apple:web": "node apple/build-web.mjs",
+    "single-file": "node scripts/single-file/build.mjs",
     "launcher:keygen": "go -C launcher run ./tools/release keygen",
     "content-seal": "node scripts/site/content-seal.mjs",
     "compress-tracks": "node scripts/tracks/compress-track-glb.mjs --all",

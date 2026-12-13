@@ -221,6 +221,8 @@ export interface CircuitVenue {
  */
 const DEV_TRACKS: readonly TrackInfo[] =
   process.env.NODE_ENV === "development" ||
+  // The single-file offline build (scripts/single-file/) carries the Test Pad inside its page
+  process.env.NEXT_PUBLIC_SINGLE_FILE === "1" ||
   (process.env.NODE_ENV !== "production" && process.env.NEXT_PUBLIC_HOSTED_CONTENT !== "1")
     ? [
         {

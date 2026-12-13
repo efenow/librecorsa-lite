@@ -27,7 +27,9 @@ export const MODS_PATH = "/mods";
  * this computer (loopback). A copy on the web has no Mods panel, reads no packages and asks for nothing under MODS_PATH:
  * mods are files on the player's own computer, as in other sims, and the site everyone plays on carries none of it.
  */
-export const modsAvailableOn = (hostname: string): boolean => /^(localhost|127\.0\.0\.1|\[::1\]|::1)$/i.test(hostname);
+export const modsAvailableOn = (hostname: string): boolean =>
+  // The single-file offline build (scripts/single-file/) serves its bundled packages from inside the page, on any host
+  process.env.NEXT_PUBLIC_SINGLE_FILE === "1" || /^(localhost|127\.0\.0\.1|\[::1\]|::1)$/i.test(hostname);
 
 /**
  * `author.name`: lowercase, the author's name first so two modders' packages never share an id. With a local id, a
