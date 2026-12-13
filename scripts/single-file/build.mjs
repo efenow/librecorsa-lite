@@ -9,7 +9,7 @@
 // - The styles are globals.css through Tailwind, with the fonts inlined.
 // - The files are public/'s (less the press kit and home page art), test-content/'s Test Pad and Pontiac, and each
 //   --content folder laid out as the site serves it (fetch-hosted.mjs writes one: the hosted cars and circuits). Each
-//   file is its own gzipped base64 block in the page, decoded only when the game asks for it (boot.js), so the page
+//   file is its own base64 block (zstd-compressed where that helps) in the page, decoded only when the game asks for it (boot.js), so the page
 //   needs no more memory than the files in use and no single string comes near a browser's length limit.
 import { build } from "esbuild";
 import postcss from "postcss";
@@ -18,7 +18,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, openSync, writeSync, closeSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gzipSync, constants as zlib } from "node:zlib";
+import { zstdCompressSync, constants as zlib } from "node:zlib";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../..");
@@ -43,7 +43,8 @@ const ENV = {
   NEXT_PUBLIC_BASE_PATH: "",
   NEXT_PUBLIC_BUILD: BUILD,
   // Every hosted car and circuit is listed when the page carries them (--content); none otherwise
-  NEXT_PUBLIC_HOSTED_CONTENT: CONTENT_DIRS.length ? "1" : "",
+  // (--hosted-listed: fetch-hosted.mjs's recorder, which lists them all to fetch them)
+  NEXT_PUBLIC_HOSTED_CONTENT: CONTENT_DIRS.length || argv.includes("--hosted-listed") ? "1" : "",
   // The key the sealed hosted models open with, masked as next.config.ts does (docs/HOSTED-CONTENT.md)
   LC_CONTENT_SEAL: await contentSeal(),
 };
@@ -169,9 +170,14 @@ for (const dir of walk(join(ROOT, "test-content/cars")).filter((f) => f.endsWith
   add(dir, `/mods/${id}`);
 }
 for (const dir of CONTENT_DIRS) add(dir, "");
-const generated = new Map([["/mods/_index.json", Buffer.from(JSON.stringify({ packages }))]]);
+const generated = new Map([
+  ["/mods/_index.json", Buffer.from(JSON.stringify({ packages }))],
+  // The game's script and its workers', as files too: boot.js decodes and runs them
+  ["/__lc/app.js", Buffer.from(appJs)],
+  ...[...workerCode].map(([name, code]) => [`/__lc/worker-${name}.js`, Buffer.from(code)]),
+]);
 
-// Formats that are compressed already gain nothing from gzip but time
+// Formats that are compressed already gain nothing from zstd but time
 const STORED = /\.(webp|jpg|jpeg|png|ogg|mp3|mp4|woff2|ktx2|zip)$/i;
 
 // ---- The page ----
@@ -180,7 +186,17 @@ console.log(`Writing ${relative(ROOT, OUT)}…`);
 mkdirSync(dirname(OUT), { recursive: true });
 const fd = openSync(OUT, "w");
 const put = (s) => writeSync(fd, s);
-const boot = readFileSync(join(HERE, "boot.js"), "utf8");
+// The zstd decoder three.js carries for KTX2 (a wasm module inlined in its script), for boot.js
+const zstd = await build({
+  ...common,
+  stdin: {
+    contents: `import { ZSTDDecoder } from "three/examples/jsm/libs/zstddec.module.js";
+      window.__lcZstd = (async () => { const d = new ZSTDDecoder(); await d.init(); return d; })();`,
+    resolveDir: ROOT,
+  },
+  format: "iife",
+});
+const boot = zstd.outputFiles.find((f) => f.path.endsWith(".js")).text + readFileSync(join(HERE, "boot.js"), "utf8");
 put(`<!DOCTYPE html>
 <html lang="en" class="dark">
 <head>
@@ -200,22 +216,20 @@ ${BUILD ? `<meta name="lc-build" content="${BUILD}">` : ""}
 `);
 let total = 0;
 const putFile = (path, bytes) => {
-  const gz = !STORED.test(path);
-  const body = gz ? gzipSync(bytes, { level: zlib.Z_BEST_COMPRESSION }) : bytes;
+  // zstd at its highest ordinary level; kept only where it saves something
+  const packed = STORED.test(path) ? bytes : zstdCompressSync(bytes, { params: { [zlib.ZSTD_c_compressionLevel]: 19 } });
+  const z = packed.length < bytes.length * 0.97;
+  const body = z ? packed : bytes;
   total += body.length;
   // The path is HTML-escaped where it could close the attribute; base64 has no characters that need it
-  put(`<script type="application/x-lc-file" data-path="${path.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"${gz ? " data-gz" : ""}>`);
+  put(`<script type="application/x-lc-file" data-path="${path.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"${z ? ` data-zstd="${bytes.length}"` : ""}>`);
   put(body.toString("base64"));
   put("</script>\n");
 };
 for (const [path, bytes] of generated) putFile(path, bytes);
 for (const [path, file] of [...files].sort()) putFile(path, readFileSync(file));
-for (const [name, code] of workerCode) {
-  if (/<\/script/i.test(code)) throw new Error(`worker ${name} holds "</script"`);
-  put(`<script type="text/plain" id="lc-worker-${name}">${code}</script>\n`);
-}
-if (/<\/script/i.test(appJs)) throw new Error('the bundle holds "</script"');
-put(`<script>${boot}</script>\n<script>${appJs}</script>\n</body>\n</html>\n`);
+if (/<\/script/i.test(boot)) throw new Error('boot.js holds "</script"');
+put(`<script>${boot}</script>\n</body>\n</html>\n`);
 closeSync(fd);
 const size = statSync(OUT).size;
 console.log(

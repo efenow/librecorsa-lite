@@ -1,10 +1,10 @@
 // The single-file build's loader, run before the game's script (scripts/single-file/build.mjs puts it in the page).
 // Like Eaglercraft's assets.epk, every file the game would fetch from the site sits inside the page, each in its own
-// base64 block (gzipped where that helps); this decodes a file the first time the game asks for it and answers the game's fetch(), <img> and worker requests from it, so the page
+// base64 block (zstd-compressed where that helps); this decodes a file the first time the game asks for it and answers the game's fetch(), <img> and worker requests from it, so the page
 // runs from a file:// address with no network. Nothing is fetched from librecorsa.org: a path that is not in the
 // archive answers 404.
 (() => {
-  /** "/surface/asphalt-h.jpg" -> its <script type="application/x-lc-file"> (base64, gzipped if data-gz) */
+  /** "/surface/asphalt-h.jpg" -> its <script type="application/x-lc-file"> (base64; zstd-compressed when it has data-zstd, the size it decodes to) */
   const blocks = new Map();
   const blobs = new Map(); // path -> Promise<Blob>, once decoded
   const blobUrls = new Map();
@@ -35,11 +35,10 @@
     if (!blobs.has(path)) {
       const block = blocks.get(path);
       const bytes = Uint8Array.from(atob(block.textContent), (c) => c.charCodeAt(0));
-      let blob = new Blob([bytes], { type: mime(path) });
-      if (block.hasAttribute("data-gz")) {
-        blob = new Response(blob.stream().pipeThrough(new DecompressionStream("gzip"))).blob()
-          .then((b) => new Blob([b], { type: mime(path) }));
-      }
+      const size = Number(block.dataset.zstd || 0);
+      const blob = size
+        ? window.__lcZstd.then((zstd) => new Blob([zstd.decode(bytes, size)], { type: mime(path) }))
+        : new Blob([bytes], { type: mime(path) });
       blobs.set(path, Promise.resolve(blob));
       // The base64 text is not needed again
       block.textContent = "";
@@ -58,7 +57,11 @@
         // No Cache Storage on this address: the bundled packages still answer
       }
     }
-    if (!blocks.has(path)) return new Response("Not in this offline build", { status: 404, statusText: "Not Found" });
+    if (!blocks.has(path)) {
+      // fetch-hosted.mjs's recorder only: a file the page lacks comes from its local proxy, which notes it
+      if (window.__lcRecord) return realFetch(window.__lcRecord + path, init);
+      return new Response("Not in this offline build", { status: 404, statusText: "Not Found" });
+    }
     const method = (init?.method ?? (typeof input === "object" && "method" in input ? input.method : "GET")).toUpperCase();
     const blob = await blobOf(path);
     return new Response(method === "HEAD" ? null : blob, {
@@ -74,6 +77,7 @@
    */
   const mapSrc = (el, value, set) => {
     const path = typeof value === "string" ? pathOf(value) : null;
+    if (path !== null && !blocks.has(path) && window.__lcRecord) return set(window.__lcRecord + path);
     if (path === null || !blocks.has(path)) return set(value);
     if (blobUrls.has(path)) return set(blobUrls.get(path));
     el.__lcSrc = value;
@@ -106,21 +110,27 @@
 
   /** A worker the build bundled into the page (build.mjs replaces `new Worker(new URL("./x.ts", import.meta.url))`) */
   window.__lcWorkerUrl = (name) => {
-    const key = "worker:" + name;
-    if (!blobUrls.has(key)) {
-      const code = document.getElementById("lc-worker-" + name).textContent;
-      blobUrls.set(key, URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
-    }
-    return blobUrls.get(key);
+    const path = "/__lc/worker-" + name + ".js";
+    if (!blobUrls.has(path)) blobUrls.set(path, URL.createObjectURL(workerBlobs.get(name)));
+    return blobUrls.get(path);
   };
+  /** The workers' code, decoded before the game starts (the page makes its workers synchronously) */
+  const workerBlobs = new Map();
 
-  /** Finds the file blocks once the page has been read (the game's script, last in the page, waits for this) */
-  window.__lcAssetsReady = new Promise((done) => {
-    const index = () => {
-      for (const block of document.querySelectorAll('script[type="application/x-lc-file"]')) blocks.set(block.dataset.path, block);
-      done();
-    };
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", index, { once: true });
-    else index();
-  });
+  /**
+   * Finds the file blocks once the page has been read, decodes the workers' code, then runs the game's script, which
+   * is a block itself (it compresses to a fifth of its size)
+   */
+  const index = async () => {
+    for (const block of document.querySelectorAll('script[type="application/x-lc-file"]')) blocks.set(block.dataset.path, block);
+    for (const path of blocks.keys()) {
+      const worker = /^\/__lc\/worker-(.+)\.js$/.exec(path);
+      if (worker) workerBlobs.set(worker[1], await blobOf(path));
+    }
+    const app = document.createElement("script");
+    app.src = URL.createObjectURL(await blobOf("/__lc/app.js"));
+    document.body.append(app);
+  };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => void index(), { once: true });
+  else void index();
 })();
