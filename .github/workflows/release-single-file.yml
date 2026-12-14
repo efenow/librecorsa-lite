@@ -1,0 +1,82 @@
+name: Release single-file builds
+
+# LibreCorsa as one offline .html file (docs/SINGLE-FILE.md), published as two releases: the full build with every
+# hosted car and circuit (about 1.1 GB), and the lite build with all of them at low quality. Started by hand from the
+# Actions tab. The hosted files are fetched by scripts/single-file/hosted-files.json, which
+# `npm run single-file:fetch` rewrites on a machine with a browser; this job needs none.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "release-single-file"
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          # zlib's zstd needs Node 22.15 or later
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci && sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Fetch the hosted cars and circuits
+        run: node scripts/single-file/fetch-hosted.mjs --from-list
+
+      - name: Build the full page
+        run: |
+          node scripts/single-file/compress-hosted.mjs
+          node scripts/single-file/build.mjs --content dist/hosted/packed --out dist/release/librecorsa.html
+          rm -rf dist/hosted/packed
+        env:
+          # Opens and shrinks the sealed models (docs/HOSTED-CONTENT.md); without it they go in unchanged
+          LIBRECORSA_CONTENT_KEY: ${{ secrets.LIBRECORSA_CONTENT_KEY }}
+
+      - name: Build the lite page
+        run: |
+          node scripts/single-file/compress-hosted.mjs --lite
+          node scripts/single-file/build.mjs --content dist/hosted/lite --out dist/release/librecorsa-lite.html
+        env:
+          LIBRECORSA_CONTENT_KEY: ${{ secrets.LIBRECORSA_CONTENT_KEY }}
+
+      - name: Publish the releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          day=$(date -u +%Y.%m.%d)-${GITHUB_RUN_NUMBER}
+          full=$(du -m dist/release/librecorsa.html | cut -f1)
+          lite=$(du -m dist/release/librecorsa-lite.html | cut -f1)
+          gh release create "single-file-$day" dist/release/librecorsa.html \
+            --target "$GITHUB_SHA" --title "LibreCorsa offline single file $day (full, $full MB)" --notes "$(cat <<EOF
+          LibreCorsa as one offline HTML file. Download \`librecorsa.html\` and open it in Chrome, Edge or Firefox: no
+          install and no network. Every hosted car and circuit is inside ($full MB), textures as WebP and sounds as
+          low-rate Vorbis. A smaller build is in the lite release.
+
+          Accounts, multiplayer and lap boards need the website and do not work from the file. Cars and circuits keep
+          their own licences (CREDITS.md). How it is built: docs/SINGLE-FILE.md.
+          EOF
+          )"
+          gh release create "single-file-lite-$day" dist/release/librecorsa-lite.html \
+            --target "$GITHUB_SHA" --title "LibreCorsa offline single file $day (lite, $lite MB)" --notes "$(cat <<EOF
+          LibreCorsa as one offline HTML file, low quality: download \`librecorsa-lite.html\` and open it in Chrome, Edge
+          or Firefox. Every hosted car and circuit is inside ($lite MB), with textures of at most 256 px on cars and
+          512 px on circuits, simplified scenery and mono 20 kbit/s sound. Physics meshes are not reduced, so the cars
+          drive as in the full build.
+
+          Accounts, multiplayer and lap boards need the website and do not work from the file. Cars and circuits keep
+          their own licences (CREDITS.md). How it is built: docs/SINGLE-FILE.md.
+          EOF
+          )"
