@@ -4,6 +4,9 @@
 // network; the page it feeds never does.
 //
 //   node scripts/single-file/fetch-hosted.mjs [--only <car or circuit id>,...] [--skip-record]
+//   node scripts/single-file/fetch-hosted.mjs --from-list    only the files hosted-files.json lists (CI: no browser)
+//
+// The files found are written to hosted-files.json beside this script, which is kept in git.
 //
 // The site has no listing of its files, so they are found the way the game finds them:
 // 1. The game's own registries (car-registry.ts, track-registry.ts with every hosted id listed) give the cars, their
@@ -25,7 +28,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../..");
 const ORIGIN = "https://librecorsa.org";
 const RAW = join(ROOT, "dist/hosted/raw");
-const RECORDED = join(ROOT, "dist/hosted/recorded.json");
+const RECORDED = join(HERE, "hosted-files.json");
 const argv = process.argv.slice(2);
 const only = new Set((argv[argv.indexOf("--only") + 1] ?? "").split(",").filter((s) => argv.includes("--only") && s));
 /** How long the page must ask for nothing before a step is done, and the most a step may take (ms) */
@@ -42,6 +45,7 @@ console.log(`${cars.length} cars, ${tracks.length} circuits in the registries`);
 // ---- The proxy: a file is fetched from the site once and kept ----
 
 const known = new Set(existsSync(RECORDED) ? JSON.parse(readFileSync(RECORDED, "utf8")) : []);
+
 const missing = new Set();
 let lastAsked = Date.now();
 
@@ -73,6 +77,16 @@ async function fetchFile(path) {
       await new Promise((r) => setTimeout(r, 1500 * attempt));
     }
   }
+}
+
+if (argv.includes("--from-list")) {
+  const queue = [...known];
+  let failed = 0;
+  await Promise.all(Array.from({ length: PARALLEL }, async () => {
+    for (let path; (path = queue.shift()); ) if (!(await fetchFile(path))) (failed++, console.warn(`  not on the site: ${path}`));
+  }));
+  console.log(`${known.size - failed} of ${known.size} listed files in ${RAW}`);
+  process.exit(0);
 }
 
 /** Only the site's content: not its API, pages or accounts */
@@ -202,7 +216,7 @@ const named = (path) => {
   try {
     const dir = path.slice(0, path.lastIndexOf("/") + 1);
     return strings(JSON.parse(readFileSync(join(RAW, path), "utf8")))
-      .filter((s) => /^[\w./-]+\.(glb|json|webp|png|jpg|ktx2|ogg|wav|mp3|bin)$/.test(s) && !s.includes(".."))
+      .filter((s) => /^[\w./-]+\.(glb|json|webp|png|jpg|ktx2|ogg|wav|mp3|bin|woff2|woff|ttf|otf)$/.test(s) && !s.includes(".."))
       .map((s) => (s.startsWith("/") ? s : dir + s));
   } catch {
     return [];

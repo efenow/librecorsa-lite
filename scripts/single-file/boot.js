@@ -108,6 +108,47 @@
     return setAttribute.call(this, name, value);
   };
 
+  /**
+   * new FontFace(family, "url(/…)") (the cars' baked dashes: simhub-dash/display.ts) reads its URL itself, past
+   * fetch(): a bundled font is handed over as its bytes instead. The game runs after the zstd decoder is ready
+   */
+  let zstdNow = null;
+  void window.__lcZstd.then((zstd) => (zstdNow = zstd));
+  const RealFontFace = window.FontFace;
+  if (RealFontFace) {
+    window.FontFace = function FontFace(family, source, descriptors) {
+      const url = typeof source === "string" ? /^\s*url\(\s*["']?([^"')]+)["']?\s*\)/.exec(source)?.[1] : undefined;
+      const path = url ? pathOf(url) : null;
+      const block = path === null ? undefined : blocks.get(path);
+      if (block?.textContent) {
+        const bytes = Uint8Array.from(atob(block.textContent), (c) => c.charCodeAt(0));
+        const size = Number(block.dataset.zstd || 0);
+        source = size ? zstdNow.decode(bytes, size) : bytes;
+      } else if (path !== null && !block && window.__lcRecord) {
+        source = `url(${window.__lcRecord}${path})`;
+      }
+      return new RealFontFace(family, source, descriptors);
+    };
+    window.FontFace.prototype = RealFontFace.prototype;
+  }
+
+  /**
+   * An audio worklet from a blob: URL (the granular engine, the replay clips, DualSense haptics) fails to load on a
+   * file:// page, whose origin is opaque; the same script as a data: URL loads
+   */
+  if (window.AudioWorklet) {
+    const addModule = AudioWorklet.prototype.addModule;
+    AudioWorklet.prototype.addModule = async function (url, options) {
+      if (typeof url === "string" && url.startsWith("blob:")) {
+        const code = new Uint8Array(await (await realFetch(url)).arrayBuffer());
+        let binary = "";
+        for (let i = 0; i < code.length; i += 0x8000) binary += String.fromCharCode(...code.subarray(i, i + 0x8000));
+        url = "data:text/javascript;base64," + btoa(binary);
+      }
+      return addModule.call(this, url, options);
+    };
+  }
+
   /** A worker the build bundled into the page (build.mjs replaces `new Worker(new URL("./x.ts", import.meta.url))`) */
   window.__lcWorkerUrl = (name) => {
     const path = "/__lc/worker-" + name + ".js";
